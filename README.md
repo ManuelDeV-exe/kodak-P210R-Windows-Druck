@@ -47,13 +47,11 @@ Die Fotogestaltung hat eine größere Vorschau, zwei Regler zum Feinpositioniere
 
 Sobald du den Druck startest, öffnet sich die Protokollansicht und zusätzlich ein eigenes Druckfenster. Dort läuft die animierte Farbzone für Gelb, Magenta, Cyan und Schutzschicht **von unten nach oben** über das Foto. Welche Farbe aktiv ist, richtet sich nach den empfangenen Druckerstatusmeldungen. Wie schnell sich die Animation bewegt, ist dagegen nur eine Veranschaulichung und keine gemessene Druckgeschwindigkeit.
 
-## Neu in Studio 1.8: Druckkalibrierung
+## Neu in Studio 1.8.2
 
-Über **Hilfe & Links → Druckkalibrierung** kannst du ein mittig platziertes Testquadrat ausdrucken, die vier Papierränder in Millimetern messen und die berechnete Korrektur speichern. Die Korrektur verschiebt das Bild erst bei der Druckausgabe, nicht in der Gestaltung. Das Testquadrat wird absichtlich ohne Korrektur gedruckt, damit eine Nachmessung sinnvoll bleibt. Die Messung sollte am fertigen Foto ohne Abreißstreifen erfolgen.
+Nach jeweils **zwei erfolgreich übertragenen Bildern** pausiert die Warteschlange standardmäßig **30 Sekunden** (5–300 Sekunden einstellbar). Countdown und **Jetzt fortsetzen** erlauben das manuelle Weiterdrucken. Schlägt ein Handshake vor der Bildübertragung fehl (z. B. `0404280000000000`), versucht das Studio nach 30 Sekunden einmal automatisch neu und bietet anschließend **Erneut versuchen** an. Bereits übertragene Bilder werden niemals automatisch erneut gesendet. Die Phasenleiste zeigt Magenta → Cyan → Gelb → Klarlack; hervorgehoben werden ausschließlich tatsächlich gemeldete Phasen.
 
-Außerdem ist die Zuordnung der beobachteten Druckphasen korrigiert: **FF** Druckstart, **05** Vorbereitung, **06** Gelb, **00** Magenta, **01** Cyan, **02** Schutzschicht, **03** abgeschlossen.
-
-Die Kalibrierung ist neu und noch am echten Gerät zu überprüfen. Die 30 Offline-Tests bestehen.
+**34 Offline-Tests bestanden.** Die neue Warteschlangensteuerung ist noch nicht am echten Drucker verifiziert. ZIP und Anleitung: im Ordner `studio/`.
 
 ## Installation
 
