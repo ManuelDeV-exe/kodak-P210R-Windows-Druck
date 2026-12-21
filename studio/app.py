@@ -18,6 +18,7 @@ from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageEnhance, ImageOps, ImageTk, ImageDraw, ImageFont, ImageFilter
 from calibration import (load_calibration, save_calibration, calibration_pattern,
                          calculate_offsets, apply_calibration, settings_path)
+from queue_control import is_safe_handshake_failure, pause_after_successes
 
 BASE = Path(__file__).resolve().parent
 DRIVER = BASE / 'driver' / 'print_photo.py'
@@ -252,9 +253,9 @@ def prepare_image(item, for_print=False):
 PRINT_PHASES = {
     'FF': ('Druckstart', '#8b9ab3', 0.0),
     '05': ('Vorbereitung', '#8b9ab3', 0.0),
-    '06': ('Gelb', '#f4d348', 0.28),
     '00': ('Magenta', '#df4da7', 0.25),
     '01': ('Cyan', '#22bacc', 0.27),
+    '06': ('Gelb', '#f4d348', 0.28),
     '02': ('Schutzschicht', '#c8d7ed', 0.27),
     '03': ('Abgeschlossen', '#34a889', 0.0),
 }
@@ -301,7 +302,7 @@ class PrintPreviewWindow:
     def __init__(self, master):
         self.master=master
         self.win=tk.Toplevel(master)
-        self.win.title('Druck läuft · P210R Studio 1.8')
+        self.win.title('Druck läuft · P210R Studio 1.8.2')
         self.win.geometry('570x750')
         self.win.minsize(420,560)
         self.win.configure(bg='#152238')
@@ -317,7 +318,9 @@ class PrintPreviewWindow:
         self.heading=tk.Label(self.win,text='Foto wird vorbereitet',bg='#152238',fg='#ffffff',font=('Segoe UI',19,'bold'))
         self.heading.pack(anchor='w',padx=22,pady=(21,4))
         self.subtitle=tk.Label(self.win,text='Warte auf Druckerstatus …',bg='#152238',fg='#b9c7dd',font=('Segoe UI',11))
-        self.subtitle.pack(anchor='w',padx=22,pady=(0,14))
+        self.subtitle.pack(anchor='w',padx=22,pady=(0,10))
+        self.phase_strip=tk.Label(self.win,text='Magenta  →  Cyan  →  Gelb  →  Klarlack',bg='#152238',fg='#b9c7dd',font=('Segoe UI',10,'bold'))
+        self.phase_strip.pack(anchor='w',padx=22,pady=(0,10))
         self.canvas=tk.Canvas(self.win,bg='#253753',highlightthickness=0)
         self.canvas.pack(fill='both',expand=True,padx=22,pady=(0,15))
         self.canvas.bind('<Configure>',lambda event:self.render())
@@ -337,6 +340,7 @@ class PrintPreviewWindow:
         self.transfer_total=0
         self.heading.configure(text=label)
         self.subtitle.configure(text='Bildübertragung · warte auf Statusmeldungen')
+        self.phase_strip.configure(text='Magenta  →  Cyan  →  Gelb  →  Klarlack')
         self.win.deiconify()
         self.win.lift()
         self.render()
@@ -349,6 +353,9 @@ class PrintPreviewWindow:
             self.phase_started=time.monotonic()
         self.last_status_at=time.monotonic()
         name=PRINT_PHASES[code][0]
+        steps=['Magenta','Cyan','Gelb','Klarlack']
+        stage={'00':'Magenta','01':'Cyan','06':'Gelb','02':'Klarlack'}.get(code)
+        self.phase_strip.configure(text='  →  '.join(('● '+step if step==stage else step) for step in steps))
         self.subtitle.configure(text=f'Drucker meldet: {name} (0x{code})'+(' ✓' if code=='03' else ''))
         self.render()
 
@@ -388,7 +395,7 @@ class PrintPreviewWindow:
 class App:
     def __init__(self, root):
         self.root = root
-        root.title('KODAK P210R Studio · 1.8')
+        root.title('KODAK P210R Studio · 1.8.2')
         self.icon_image = ImageTk.PhotoImage(make_icon())
         root.iconphoto(True, self.icon_image)
         root.geometry('1160x820')
@@ -398,6 +405,8 @@ class App:
         self.ui_messages = queue.Queue()
         self.running = False
         self.cancel_flag = threading.Event()
+        self.advance_event = threading.Event()
+        self.batch_pause = tk.IntVar(value=30)
         self.preview_photo = None
         self.refresh_after = None
         self.drag_start = None
@@ -448,7 +457,7 @@ class App:
         links.add_command(label='GitHub – Anleitung',command=lambda:webbrowser.open('https://github.com/ManuelDeV-exe/kodak-P210R-Windows-Druck#installation'))
         links.add_separator()
         links.add_command(label='Druckkalibrierung…',command=self.open_calibration)
-        links.add_command(label='Über Studio 1.8',command=lambda:messagebox.showinfo('Über P210R Studio','KODAK P210R Studio 1.8\nUnabhängiges, KI-unterstütztes Hobbyprojekt\nBluetooth-Druckroutine auf Basis V2.3'))
+        links.add_command(label='Über Studio 1.8.2',command=lambda:messagebox.showinfo('Über P210R Studio','KODAK P210R Studio 1.8.2\nUnabhängiges, KI-unterstütztes Hobbyprojekt\nBluetooth-Druckroutine auf Basis V2.3'))
         help_btn['menu']=links
         nav=ttk.Frame(self.shell);nav.pack(fill='x',pady=(0,12))
         self.nav_buttons={}
@@ -612,7 +621,16 @@ class App:
         self.stop_btn.pack(side='right',padx=(5,0))
         self.start_btn=ttk.Button(action_row,text='Stapel drucken',style='Primary.TButton',command=self.start)
         self.start_btn.pack(side='right',padx=(5,0))
+        retry_row=ttk.Frame(self.footer,padding=(7,3));retry_row.pack(fill='x')
+        self.retry_btn=ttk.Button(retry_row,text='🔄 Erneut versuchen',command=self.retry, state='disabled')
+        self.retry_btn.pack(side='right',padx=(5,0))
+        self.continue_btn=ttk.Button(retry_row,text='▶ Jetzt fortsetzen',command=self.skip_pause,state='disabled')
+        self.continue_btn.pack(side='right',padx=(5,0))
         ttk.Button(action_row,text='JPEG exportieren',command=self.export).pack(side='right',padx=5)
+        pause_row=ttk.Frame(self.footer,padding=(7,3));pause_row.pack(fill='x')
+        ttk.Label(pause_row,text='Automatische Pause nach 2 Bildern:').pack(side='left')
+        ttk.Spinbox(pause_row,from_=5,to=300,increment=5,textvariable=self.batch_pause,width=6).pack(side='left',padx=(8,4))
+        ttk.Label(pause_row,text='Sekunden (5–300)').pack(side='left')
         self.progress=ttk.Progressbar(self.footer,mode='indeterminate',length=180)
         self.progress.pack(fill='x',pady=(9,0))
         self.progress['value']=0
@@ -997,7 +1015,7 @@ class App:
         port=self.port.get().strip()
         if not port:
             return messagebox.showerror('COM-Port','Bitte COM-Port eintragen.',parent=parent)
-        self.running=True;self.cancel_flag.clear()
+        self.running=True;self.cancel_flag.clear();self.advance_event.clear()
         self.start_btn.configure(state='disabled');self.stop_btn.configure(state='disabled')
         self.progress.start(12);self._show_page('log')
         self.status.set('Kalibrierblatt wird gedruckt …')
@@ -1087,7 +1105,12 @@ class App:
         # Immutable snapshot; edits are disabled while running.
         snapshot=[copy.copy(x) for x in self.items if x.enabled]
         calibration_snapshot=dict(self.calibration)
-        self.running=True;self.cancel_flag.clear()
+        try:
+            pause_seconds=int(self.batch_pause.get())
+            if not 5<=pause_seconds<=300:raise ValueError()
+        except (ValueError,tk.TclError):
+            return messagebox.showerror('Pause','Bitte eine Pause zwischen 5 und 300 Sekunden eingeben.')
+        self.running=True;self.cancel_flag.clear();self.advance_event.clear()
         self.start_btn.configure(state='disabled');self.stop_btn.configure(state='normal')
         self.status.set('Druck läuft …')
         self.phase.set('Druckphase: Übertragung / Vorbereitung')
@@ -1098,71 +1121,131 @@ class App:
         else:
             self.print_window.active=True
             self.print_window.win.deiconify()
-        threading.Thread(target=self._worker,args=(snapshot,port,self.poll_var.get(),calibration_snapshot),daemon=True).start()
+        threading.Thread(target=self._worker,args=(snapshot,port,self.poll_var.get(),calibration_snapshot,pause_seconds),daemon=True).start()
+
+    def retry(self):
+        if self.running:
+            self.ui_messages.put(('log','Manueller Wiederholungsversuch angefordert.'))
+            self.advance_event.set()
+
+    def skip_pause(self):
+        if self.running:
+            self.ui_messages.put(('log','Automatische Pause manuell beendet.'))
+            self.advance_event.set()
 
     def stop(self):
+        self.advance_event.set()
         self.cancel_flag.set();self._log('Stop angefordert: aktueller Druck läuft zu Ende.')
         self.status.set('Stop nach aktuellem Foto angefordert')
 
-    def _worker(self,items,port,poll,calibration):
+    def _wait_until(self, seconds, kind, message):
+        """Interruptible pause. No Tk calls on background thread."""
+        self.advance_event.clear()
+        self.ui_messages.put(('control',kind))
+        deadline=time.monotonic()+seconds if seconds is not None else None
+        previous=None
+        try:
+            while not self.cancel_flag.is_set():
+                if self.advance_event.wait(0.2):
+                    # Stop also wakes the wait and will be respected by the caller.
+                    return not self.cancel_flag.is_set()
+                remaining=None if deadline is None else max(0,math.ceil(deadline-time.monotonic()))
+                if remaining is not None and remaining<=0:
+                    return True
+                if remaining != previous:
+                    previous=remaining
+                    text=message+(f' · noch {remaining} s' if remaining is not None else ' · auf Klick warten')
+                    self.ui_messages.put(('status',text))
+            return False
+        finally:
+            self.advance_event.clear()
+            self.ui_messages.put(('control','printing'))
+
+    def _worker(self,items,port,poll,calibration,pause_seconds):
         jobid=time.strftime('%Y%m%d_%H%M%S')
         work=OUTPUT/jobid;work.mkdir(parents=True,exist_ok=True)
         jobs=[(item,c) for item in items for c in range(1,item.copies+1)]
         successful=0;failed=0
         for index,(item,copy_num) in enumerate(jobs,1):
             if self.cancel_flag.is_set():break
-            self.ui_messages.put(('status',f'Foto {index}/{len(jobs)}: {item.name}'))
+            if pause_after_successes(successful,index,len(jobs)):
+                self.ui_messages.put(('log',f'2 Fotos fertig · {pause_seconds} Sekunden Druckpause vor Foto {index}/{len(jobs)}.'))
+                self.ui_messages.put(('tree',(item.uid,'Pause')))
+                if not self._wait_until(pause_seconds,'pause','Abkühlpause vor Foto '+str(index)):
+                    break
+                self.ui_messages.put(('log','Druckpause beendet.'))
+            if self.cancel_flag.is_set():break
             self.ui_messages.put(('print_photo',(copy.copy(item),index,len(jobs))))
-            self.ui_messages.put(('tree',(item.uid,'Druck läuft')))
-            target=work/f'{index:04d}_{item.uid}.jpg';report=work/f'{index:04d}_{item.uid}.json'
+            target=work/f'{index:04d}_{item.uid}.jpg'
             try:
                 apply_calibration(prepare_image(item,for_print=True),calibration).save(target,'JPEG',quality=94,subsampling=0,optimize=False)
-                args=[sys.executable,str(DRIVER),'--send','--port',port,'--image',str(target),'--report',str(report)]
-                if poll:args.append('--poll')
-                self.ui_messages.put(('log',f'{index}/{len(jobs)} → {item.name}, Kopie {copy_num}/{item.copies}'))
-                # The v2.3 script remains an external, unmodified subprocess.
-                # Line-buffered driver output makes observed print phases visible in real time.
-                # No serial/Bluetooth frame or transfer behavior is modified.
-                args.append('--emit-phases')
-                output_lines=[]
-                with subprocess.Popen(args,cwd=str(BASE),stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
-                                      text=True,encoding='utf-8',errors='replace',bufsize=1) as process:
-                    began=time.monotonic()
-                    for line in process.stdout:
-                        output_lines.append(line)
-                        event = parse_driver_event(line)
-                        if event is not None:
-                            if event[0] == 'phase':
-                                code, name = event[1], event[2]
-                                self.ui_messages.put(('phase', f'{code} {name}'))
-                                self.ui_messages.put(('tree',(item.uid,name)))
-                                self.ui_messages.put(('log',f'Druckerstatus: 0x{code} · {name}'))
-                            elif event[0] == 'transfer':
-                                self.ui_messages.put(('transfer',(event[1], event[2])))
-                            elif event[0] == 'diagnostic':
-                                self.ui_messages.put(('log','Diagnose: '+event[1]))
-                        if time.monotonic()-began>300:
-                            process.kill()
-                            raise TimeoutError('Druckauftrag nach 300 Sekunden abgebrochen')
-                    code=process.wait(timeout=5)
-                result_stdout=''.join(output_lines)
-                try:data=json.loads(report.read_text(encoding='utf-8'))
-                except Exception:data={}
-                error=data.get('error')
-                if code!=0 or error or data.get('result')=='error':
-                    failed+=1;self.ui_messages.put(('tree',(item.uid,'Fehler')))
-                    self.ui_messages.put(('log',f'Druckfehler: {error or result_stdout[-800:]}'))
-                    self.cancel_flag.set()  # don't continue batch after protocol failure
-                else:
-                    successful+=1
-                    self.ui_messages.put(('tree',(item.uid,'Übertragen')))
-                    self.ui_messages.put(('log',f'Übertragung abgeschlossen · Druckbericht: {report.name} · Status: {data.get("result","unbekannt")}'))
-                if self.cancel_flag.is_set():break
             except Exception as ex:
                 failed+=1;self.cancel_flag.set()
                 self.ui_messages.put(('tree',(item.uid,'Fehler')))
-                self.ui_messages.put(('log',f'Fehler: {ex}. Stapel wird zur Sicherheit beendet.'))
+                self.ui_messages.put(('log',f'Bildvorbereitung fehlgeschlagen: {ex}'))
                 break
+            attempt=0
+            while not self.cancel_flag.is_set():
+                attempt+=1
+                self.ui_messages.put(('status',f'Foto {index}/{len(jobs)} · Versuch {attempt}: {item.name}'))
+                self.ui_messages.put(('tree',(item.uid,'Druck läuft')))
+                # Preserve all attempt reports; never overwrite evidence of transient errors.
+                report=work/f'{index:04d}_{item.uid}_versuch{attempt}.json'
+                args=[sys.executable,str(DRIVER),'--send','--port',port,'--image',str(target),'--report',str(report),'--emit-phases']
+                if poll:args.append('--poll')
+                self.ui_messages.put(('log',f'Foto {index}/{len(jobs)} → {item.name}, Kopie {copy_num}/{item.copies}, Versuch {attempt}'))
+                output_lines=[]
+                data={};rc=None
+                try:
+                    with subprocess.Popen(args,cwd=str(BASE),stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+                                          text=True,encoding='utf-8',errors='replace',bufsize=1) as process:
+                        began=time.monotonic()
+                        for line in process.stdout:
+                            output_lines.append(line)
+                            event=parse_driver_event(line)
+                            if event is not None:
+                                if event[0]=='phase':
+                                    code,name=event[1],event[2]
+                                    self.ui_messages.put(('phase',f'{code} {name}'))
+                                    self.ui_messages.put(('tree',(item.uid,name)))
+                                    self.ui_messages.put(('log',f'Druckerstatus: 0x{code} · {name}'))
+                                elif event[0]=='transfer':
+                                    self.ui_messages.put(('transfer',(event[1],event[2])))
+                                elif event[0]=='diagnostic':
+                                    self.ui_messages.put(('log','Diagnose: '+event[1]))
+                            if time.monotonic()-began>300:
+                                process.kill()
+                                raise TimeoutError('Druckauftrag nach 300 Sekunden abgebrochen')
+                        rc=process.wait(timeout=5)
+                    try:data=json.loads(report.read_text(encoding='utf-8'))
+                    except Exception:data={}
+                    error=data.get('error') or ('Druckroutine meldet Fehler' if data.get('result')=='error' else None)
+                    if rc or error:
+                        raise RuntimeError(str(error or f'Druckprozess Code {rc}'))
+                except Exception as ex:
+                    error=str(ex)
+                    self.ui_messages.put(('log',f'Fehler in Versuch {attempt}: {error} · Antwortbericht: {report.name}'))
+                    if not is_safe_handshake_failure(data,error):
+                        # Data may have left the host. Never retransmit automatically or via retry.
+                        failed+=1;self.cancel_flag.set()
+                        self.ui_messages.put(('tree',(item.uid,'Fehler · unklarer Druckstatus')))
+                        self.ui_messages.put(('log','Sicherheitsstopp: Druckbeginn oder Übertragung nicht zuverlässig ausgeschlossen. Keine Wiederholung.'))
+                        break
+                    self.ui_messages.put(('tree',(item.uid,'Warte auf Drucker')))
+                    if attempt==1:
+                        self.ui_messages.put(('log','Handshake vor Bildübertragung fehlgeschlagen. Ein automatischer Wiederholungsversuch nach 30 s.'))
+                        if not self._wait_until(30,'retry','Drucker noch nicht bereit – Wiederholung'):
+                            break
+                    else:
+                        self.ui_messages.put(('log','Drucker weiterhin nicht bereit. „Erneut versuchen“ klicken oder stoppen.'))
+                        if not self._wait_until(None,'retry','Drucker nicht bereit – Erneut versuchen'):
+                            break
+                    continue
+                successful+=1
+                self.ui_messages.put(('tree',(item.uid,'Fertig / übertragen')))
+                self.ui_messages.put(('log',f'Foto {index}/{len(jobs)} abgeschlossen laut Druckerprotokoll · {report.name} · Status: {data.get("result","unbekannt")}'))
+                break
+            if self.cancel_flag.is_set():break
         self.ui_messages.put(('finished',(successful,failed,self.cancel_flag.is_set(),str(work))))
 
     def _poll_ui(self):
@@ -1171,6 +1254,9 @@ class App:
                 action,data=self.ui_messages.get_nowait()
                 if action=='log':self._log(data)
                 elif action=='status':self.status.set(data)
+                elif action=='control':
+                    self.retry_btn.configure(state='normal' if data=='retry' else 'disabled')
+                    self.continue_btn.configure(state='normal' if data=='pause' else 'disabled')
                 elif action=='transfer':
                     done,total=data
                     if self.print_window is not None and self.print_window.win.winfo_exists():
@@ -1191,6 +1277,7 @@ class App:
                 elif action=='finished':
                     success,failed,stopped,path=data
                     self.running=False;self.start_btn.configure(state='normal');self.stop_btn.configure(state='disabled')
+                    self.retry_btn.configure(state='disabled');self.continue_btn.configure(state='disabled')
                     self.progress.stop();self.progress['value']=0
                     if self.print_window is not None and self.print_window.win.winfo_exists():self.print_window.finish()
                     msg=f'{success} Übertragungen abgeschlossen, {failed} Fehler'+(' · Stapel gestoppt' if stopped else '')
